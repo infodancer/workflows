@@ -241,3 +241,49 @@ jobs:
 
 Don't add it to a repo that already calls `go-ci.yml`: the scan runs there
 through `run_gitleaks`, and a second job would only scan the same history twice.
+
+### `dependabot-auto-merge.yml`
+
+Squash-merges a Dependabot PR once every check on it has passed, if the update is small enough to land without a person reading it. Otherwise the PR stays open and the run carries a warning saying why.
+
+```yaml
+# .github/workflows/dependabot-auto-merge.yml in the caller repo
+name: Auto-merge Dependabot PRs
+on:
+  workflow_run:
+    workflows: ["CI"] # every workflow that runs on PRs, by its `name:`
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  auto-merge:
+    permissions:
+      contents: write # merge
+      pull-requests: write # merge
+      checks: read # private repos answer 403 without it
+      actions: read # `write` if dispatch_after_merge is set
+    uses: infodancer/workflows/.github/workflows/dependabot-auto-merge.yml@v0
+    # with:
+    #   dispatch_after_merge: docker-publish.yml
+```
+
+| input | required | default | notes |
+|---|---|---|---|
+| `dispatch_after_merge` | no | `""` | workflow file to start on the default branch after a merge; it needs a `workflow_dispatch` trigger, and the caller has to grant `actions: write` |
+| `runner` | no | `["ubuntu-latest"]` | `runs-on` labels as a JSON array string |
+
+**List every PR workflow in the trigger.** The job runs when a listed workflow finishes, and holds the PR if anything is still going. If the slowest workflow is not listed, nothing runs the job again after it finishes, and the PR is never merged. The warning names what was still running.
+
+**A merge does not trigger `on: push` workflows.** GitHub suppresses them for anything done with `GITHUB_TOKEN`. A repo that builds an image on push to main has to name that workflow in `dispatch_after_merge`, or main moves on without a new image.
+
+**What is held for a person:**
+
+- a major version update, or one Dependabot did not label with a size;
+- a change to anything from HashiCorp, direct, indirect or vendored, since its December 2026 release-pipeline breach;
+- a PR with a commit that is not a signed Dependabot commit;
+- a PR with a failed, unfinished or missing check.
+
+Size is Dependabot's own label, which counts `0.44` to `0.45` as minor even though semver allows a `0.x` minor to break callers. The caller's tests are what stands between such an update and main, so don't add this to a repo whose tests you would not trust with that.
+
+An API error fails the job instead of holding the PR, so a missing permission shows up red. The decision step is tested against recorded API responses in this repo's own CI (`tests/dependabot-auto-merge-step.sh`).
