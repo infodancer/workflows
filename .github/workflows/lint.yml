@@ -71,3 +71,13 @@ jobs:
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: Test the scan step
         run: tests/gitleaks-step.sh
+
+  # Run the dependabot-auto-merge.yml decision step against recorded API
+  # responses. It merges without a person looking, so every reason to hold a PR
+  # has a case here.
+  dependabot-auto-merge-step:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - name: Test the decision step
+        run: tests/dependabot-auto-merge-step.sh

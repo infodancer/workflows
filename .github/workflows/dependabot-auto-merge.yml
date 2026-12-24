@@ -1,0 +1,185 @@
+name: Auto-merge Dependabot PRs (reusable)
+
+# Squash-merge a Dependabot PR once every check on it has finished and passed,
+# if the update is one that may land without a person reading it. Anything else
+# is left open, with the reason as a warning on the run.
+#
+# A PR merges only when all of these hold:
+#   - it is open, from this repository, by dependabot[bot], onto the default
+#     branch, and its head is still the commit the checks ran on;
+#   - every commit in it is Dependabot's and signed by GitHub;
+#   - Dependabot's own metadata calls every update in it a patch or a minor;
+#   - it touches nothing from HashiCorp, directly or indirectly;
+#   - every workflow run and check run on the commit has completed, none
+#     failed, and at least one succeeded.
+#
+# Not GitHub's native auto-merge (`gh pr merge --auto`): that needs branch
+# protection to wait for the checks, which private repositories on a free plan
+# do not have.
+#
+# There is no approval step. GITHUB_TOKEN may not approve PRs unless a
+# repository setting allows it, and an approval by the job that merges is not
+# a review.
+#
+# Permissions come from the calling job, which has to grant them all; see the
+# README. They are not declared here because a caller granting less than a
+# reusable workflow declares fails to start, and only callers that dispatch
+# need `actions: write`.
+
+on:
+  workflow_call:
+    inputs:
+      dispatch_after_merge:
+        description: >-
+          Workflow file to start on the default branch after a merge, e.g.
+          docker-publish.yml. GitHub does not run `on: push` workflows for a
+          merge made with GITHUB_TOKEN, so an image build that relies on the
+          push needs this. The workflow must have a workflow_dispatch trigger.
+          Empty starts nothing.
+        required: false
+        type: string
+        default: ""
+      runner:
+        description: >-
+          runs-on labels, as a JSON array string. Defaults to GitHub-hosted
+          Ubuntu.
+        required: false
+        type: string
+        default: '["ubuntu-latest"]'
+
+jobs:
+  merge:
+    name: auto-merge
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    # Two workflows finishing together would otherwise both try to merge.
+    concurrency:
+      group: dependabot-auto-merge-${{ github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
+    steps:
+      # tests/dependabot-auto-merge-step.sh runs this script against recorded
+      # API responses; keep the step name in sync with it.
+      #
+      # Nothing from the PR is checked out or executed: this job holds a write
+      # token, so the PR is only ever read as data.
+      - name: Merge if every condition holds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          DISPATCH_WORKFLOW: ${{ inputs.dispatch_after_merge }}
+        run: |
+          set -euo pipefail
+
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+
+          # An API error stops the job as a failure. Treating one as an empty
+          # answer would read as "no checks failed".
+          fetch() { gh api --paginate --slurp "repos/$REPO/$2" > "$tmp/$1.json"; }
+
+          # Held is a decision, not a failure, so the job stays green; the
+          # warning and summary say why the PR is still open.
+          hold() {
+            echo "::warning::Held PR #$pr for a person: $1"
+            echo "Held PR #$pr for a person: $1" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+
+          fetch pulls "commits/$SHA/pulls?per_page=100"
+          pr=$(jq -r --arg sha "$SHA" --arg repo "$REPO" --arg base "$DEFAULT_BRANCH" '
+            [.[][] | select(
+              .state == "open" and (.draft | not)
+              and .user.login == "dependabot[bot]"
+              and .head.sha == $sha
+              and .head.repo.full_name == $repo
+              and .base.repo.full_name == $repo
+              and .base.ref == $base)
+            | .number] | first // empty' "$tmp/pulls.json")
+          if [ -z "$pr" ]; then
+            echo "No open Dependabot PR has $SHA as its head; nothing to do."
+            exit 0
+          fi
+
+          # Someone else's commit on a Dependabot branch gets a person's review.
+          fetch commits "pulls/$pr/commits?per_page=100"
+          jq -e '[.[][]] | length > 0 and all(.[];
+              .author.login == "dependabot[bot]"
+              and .committer.login == "web-flow"
+              and .commit.verification.verified == true)' "$tmp/commits.json" >/dev/null \
+            || hold "it has a commit that is not a signed Dependabot commit."
+
+          # The metadata block ends the commit message. Release notes quoted
+          # above it could contain anything, so only the last block counts.
+          # Every update has to state a size: Dependabot omits it when it
+          # cannot tell.
+          jq -r '[.[][]] | last | .commit.message' "$tmp/commits.json" | tr -d '\r' | awk '
+            /^updated-dependencies:$/ { inside = 1; n = 0; next }
+            /^\.\.\.$/                { inside = 0 }
+            inside                    { block[++n] = $0 }
+            END { for (i = 1; i <= n; i++) print block[i] }' > "$tmp/meta"
+          updates=$(grep -c '^- dependency-name: ' "$tmp/meta" || true)
+          small=$(grep -cE '^  update-type: version-update:semver-(minor|patch)$' "$tmp/meta" || true)
+          if grep -q '^  update-type: version-update:semver-major$' "$tmp/meta"; then
+            hold "it contains a major version update."
+          fi
+          if [ "$updates" -eq 0 ] || [ "$updates" -ne "$small" ]; then
+            hold "Dependabot did not label every update as patch or minor ($small of $updates)."
+          fi
+
+          # HashiCorp's release pipeline was breached in December 2026, and a
+          # signature proves nothing if the signing key was taken. This is a
+          # fixed rule rather than an input so that lifting it is one change,
+          # made here. It reads changed lines, not context, so a dependency
+          # that merely sits next to one does not hold a PR.
+          fetch files "pulls/$pr/files?per_page=100"
+          count=$(jq '[.[][]] | length' "$tmp/files.json")
+          if [ "$count" -eq 0 ] || [ "$count" -ge 3000 ]; then
+            hold "its file list is empty or longer than the API returns ($count files)."
+          fi
+          # GitHub leaves out the patch of a very large file. For vendored code
+          # the path is enough; anywhere else an unread change is not checked.
+          unread=$(jq -r '[.[][] | select(.patch == null and .status != "renamed")
+            | .filename | select(test("(^|/)vendor/") | not)] | join(", ")' "$tmp/files.json")
+          [ -z "$unread" ] || hold "GitHub returned no diff for $unread."
+          hashicorp=$(jq -r '[.[][] | select(
+              (.filename | test("hashicorp"; "i"))
+              or ((.patch // "") | split("\n") | any(.[]; test("^[+-].*hashicorp"; "i"))))
+            | .filename] | .[:5] | join(", ")' "$tmp/files.json")
+          [ -z "$hashicorp" ] || hold "it changes something from HashiCorp ($hashicorp)."
+
+          # Workflow runs as well as check runs: a job that waits on another
+          # has no check run until that one finishes, so a commit can look
+          # complete while its workflow is still going.
+          fetch runs "actions/runs?head_sha=$SHA&per_page=100"
+          fetch checks "commits/$SHA/check-runs?per_page=100"
+          jq -n --slurpfile r "$tmp/runs.json" --slurpfile c "$tmp/checks.json" '
+            [$r[0][].workflow_runs[], $c[0][].check_runs[]
+             | {name, status, conclusion}]' > "$tmp/all.json"
+          failed=$(jq -r '[.[] | select(.status == "completed"
+            and .conclusion != "success" and .conclusion != "skipped") | .name]
+            | unique | join(", ")' "$tmp/all.json")
+          [ -z "$failed" ] || hold "these did not pass: $failed."
+          pending=$(jq -r '[.[] | select(.status != "completed") | .name]
+            | unique | join(", ")' "$tmp/all.json")
+          [ -z "$pending" ] || hold "still running: $pending. This job runs again only when a workflow listed in the caller's workflow_run trigger finishes, so list every workflow that runs on PRs."
+          jq -e '[$c[0][].check_runs[] | select(.conclusion == "success")] | length > 0' \
+            -n --slurpfile c "$tmp/checks.json" >/dev/null \
+            || hold "no check on it succeeded."
+
+          # Pinned to the commit that was checked, so a push in the meantime
+          # makes the merge fail rather than land unchecked.
+          gh pr merge "$pr" -R "$REPO" --squash --match-head-commit "$SHA"
+          echo "Merged PR #$pr." | tee -a "$GITHUB_STEP_SUMMARY"
+
+          if [ -n "$DISPATCH_WORKFLOW" ]; then
+            gh workflow run "$DISPATCH_WORKFLOW" -R "$REPO" --ref "$DEFAULT_BRANCH" || {
+              echo "::error::PR #$pr is merged, but $DISPATCH_WORKFLOW could not start on $DEFAULT_BRANCH. Start it by hand; check that it has a workflow_dispatch trigger and that the caller grants actions: write."
+              exit 1
+            }
+          fi
